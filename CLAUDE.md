@@ -123,6 +123,17 @@ gained a migration with your number, renumber yours.
 > Staging: on hold. When it exists, merges to `main` auto-deploy to staging and QA
 > runs there before a prod release.
 
+## GitHub from Claude Code sessions
+
+Cloud agent sessions can only use GitHub's **REST** API (GraphQL is blocked), so
+`gh issue create`, `gh pr create`, `gh pr view` etc. fail there. Use `gh api`:
+- Claim: `gh api -X POST repos/{owner}/{repo}/issues/<n>/labels -f 'labels[]=status:in-progress'`
+  (and `-X DELETE repos/{owner}/{repo}/issues/<n>/labels/status:ready`), then
+  `gh api repos/{owner}/{repo}/issues/<n>/comments -f body='Claimed: branch ..., session ...'`
+- Open PR: `gh api repos/{owner}/{repo}/pulls -f title='feat: ...' -f head=<branch> -f base=main -f body='Closes #<n> ...' -F draft=true`
+- Ready for review: `gh api -X POST repos/{owner}/{repo}/pulls/<n>/ccr/ready_for_review`
+- Review: `gh api repos/{owner}/{repo}/pulls/<n>/reviews -f event=COMMENT -f body='Verdict: Approve ...'`
+
 ## Agent etiquette
 
 - Stay in scope. Unrelated problems you notice become new issues, not drive-by edits.
