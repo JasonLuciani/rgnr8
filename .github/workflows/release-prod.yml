@@ -73,8 +73,26 @@ jobs:
             case "$name" in "#"*|"") continue ;; esac
             [ -z "$id" ] && continue
             echo "::group::$name ($id)"
-            dep=$(curl -fsS -X POST "${auth[@]}" -H "Content-Type: application/json" \
-                    -d "{\"commitId\":\"$SHA\"}" "$api/services/$id/deploys" | jq -r .id)
+            # Already live on this exact commit (e.g. it auto-deployed on merge)? Skip it.
+            live_commit=$(curl -fsS "${auth[@]}" "$api/services/$id/deploys?limit=20" \
+              | jq -r '[.[] | .deploy | select(.status == "live")][0].commit.id // empty')
+            if [ "$live_commit" = "$SHA" ]; then
+              echo "$name: already live on $SHA, skipping"
+              echo "- $name: already live (skipped)" >> "$GITHUB_STEP_SUMMARY"
+              echo "::endgroup::"; continue
+            fi
+            # Trigger the deploy. Render can refuse briefly (e.g. a cron job mid-run),
+            # so retry, and always print Render's own error message.
+            dep=""
+            for attempt in 1 2 3 4 5; do
+              code=$(curl -sS -o /tmp/resp.json -w '%{http_code}' -X POST "${auth[@]}" \
+                       -H "Content-Type: application/json" \
+                       -d "{\"commitId\":\"$SHA\"}" "$api/services/$id/deploys")
+              if [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then dep=$(jq -r .id /tmp/resp.json); break; fi
+              echo "::warning::$name: Render answered HTTP $code (attempt $attempt): $(cat /tmp/resp.json)"
+              sleep 30
+            done
+            [ -n "$dep" ] && [ "$dep" != "null" ] || { echo "::error::$name: Render refused the deploy after 5 attempts. Last answer: HTTP $code $(cat /tmp/resp.json)"; exit 1; }
             echo "deploy $dep started"
             for i in $(seq 1 120); do   # up to 40 min
               st=$(curl -fsS "${auth[@]}" "$api/services/$id/deploys/$dep" | jq -r .status)
