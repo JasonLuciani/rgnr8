@@ -1,6 +1,8 @@
 # Weekly dependency updates, batched so they do not flood the PR queue.
 # PR titles come out as "chore(deps): ..." to pass the PR hygiene check.
 # Dependabot PRs follow the same rules: CI green + review + human merge.
+# Major versions are ignored: plan those as their own ticket. (Security updates
+# are unaffected; ignore rules only apply to routine version updates.)
 version: 2
 updates:
   - package-ecosystem: npm
@@ -11,6 +13,9 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: pip
     directory: "/"
     schedule: { interval: weekly, day: monday }
@@ -19,6 +24,9 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: "/"
     schedule: { interval: weekly, day: monday }
@@ -27,6 +35,9 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: "/deploy"
     schedule: { interval: weekly, day: monday }
@@ -35,3 +46,6 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
