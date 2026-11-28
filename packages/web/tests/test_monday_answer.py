@@ -10,7 +10,7 @@ with the floor/low point/cushion as a quiet line, not tiles (18).
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any
 
 from factory import app_with_two_tenants
@@ -49,8 +49,15 @@ class _Qbo:
 SPEND = [("Rent", 1_200_000), ("Software", 90_000), ("Wages", 3_600_000), ("Rent", 0)]
 
 
+# The cost window is "the last three full months before today", so the page text
+# depends on the date. Pin the business clock so these tests don't rot as the
+# calendar moves (they broke once Q3 2026 stopped being the last full quarter).
+TODAY = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
+
+
 def _app(lines: "list[tuple[str, int]] | None" = SPEND, store: Any = None) -> WebApp:
     app = app_with_two_tenants()
+    app._business_clock = lambda: TODAY
     if store is not None:
         app._store = store
     app._qbo = _Qbo(_QboClient(lines) if lines is not None else None)

@@ -1,0 +1,45 @@
+name: Guard main
+
+# Soft enforcement for repos where GitHub branch protection isn't available:
+# every commit that lands on main must have come from a merged PR. A direct push
+# turns this check red on main and opens an issue so it gets noticed and fixed.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  came-from-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every pushed commit belongs to a merged PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          PUSHER: ${{ github.event.pusher.name }}
+        run: |
+          set -euo pipefail
+          if [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            shas="$AFTER"
+          else
+            shas=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq '.commits[].sha')
+          fi
+          bad=""
+          for sha in $shas; do
+            n=$(gh api "repos/$REPO/commits/$sha/pulls" --jq '[.[] | select(.merged_at != null and .base.ref == "main")] | length')
+            if [ "$n" = "0" ]; then bad="$bad $sha"; fi
+          done
+          if [ -n "$bad" ]; then
+            echo "::error::Commits pushed to main without a merged PR:$bad"
+            body=$(printf 'Commits landed on `main` without going through a PR (pushed by @%s):\n\n%s\n\nPer CLAUDE.md, `main` only changes via merged PRs. Review these commits; if anything needs undoing, do it with a PR.' "$PUSHER" "$(for s in $bad; do echo "- $s"; done)")
+            gh issue create --repo "$REPO" --title "Direct push to main detected" --label "process" --body "$body" \
+              || gh issue create --repo "$REPO" --title "Direct push to main detected" --body "$body"
+            exit 1
+          fi
+          echo "All commits on main came from merged PRs."

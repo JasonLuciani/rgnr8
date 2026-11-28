@@ -107,6 +107,7 @@ from .csp import new_nonce as _csp_new_nonce
 from .books_screens import money as _dollars
 from .books_screens import (
     account_label,
+    render_account_form,
     render_books_home,
     render_books_statements,
     render_chart_of_accounts,
@@ -172,7 +173,7 @@ from .payroll_screens import (
     render_payroll_unavailable,
 )
 from .qbo_sync import QboSyncSummary, build_inputs_from_qbo, merge_refresh
-from .rbac import AccessPolicy, Permission, Role, User, UserDirectory
+from .rbac import AccessPolicy, Permission, Role, User, UserDirectory, role_permissions
 from .reconcile_screens import (
     render_import_result,
     render_pick_account,
@@ -216,6 +217,11 @@ from .parallel_run import (
 )
 from .debt_screens import render_debt, render_debt_unavailable, render_loan_detail
 from .asset_screens import render_asset_detail, render_assets, render_assets_unavailable
+from .company_time import (
+    DEFAULT_COMPANY_TIMEZONE,
+    company_today,
+    validate_timezone,
+)
 from .health_screens import fiscal_year_start, render_health, render_health_unavailable
 from .ask_screens import render_ask, render_ask_unavailable
 from .copilot_bridge import AskService, LedgerReaderAdapter, copilot_scopes
@@ -262,6 +268,8 @@ from .attention import Signals as AttentionSignals
 from .attention import gather as attention_gather
 from .screens import (
     CloseBoard,
+    CloseOverrideRecord,
+    GateCheck,
     default_close_board,
     render_ar_body,
     render_briefing_body,
@@ -497,6 +505,49 @@ def _suggested_code(suggestion: object) -> str:
     return ""
 
 
+_JE_LINE_FIELD = re.compile(r"(?:code|debit|credit|name|memo)([1-9]\d*)")
+
+
+def _line_indexes(data: "Mapping[str, object]") -> list[int]:
+    """The line numbers a journal-entry form carried, in order. Rows can be added
+    and removed on the page, so they need not run 1..n."""
+    found = {int(m.group(1)) for k in data if (m := _JE_LINE_FIELD.fullmatch(str(k)))}
+    return sorted(found)
+
+
+def _dimensions_by_line(data: "Mapping[str, object]", indexes: list[int]) -> dict[int, dict[str, str]]:
+    """Group `dim_<key><n>` fields by line n. A dimension key may itself end in
+    digits, so a field belongs to the largest line number its name ends with."""
+    out: dict[int, dict[str, str]] = {}
+    for form_key, raw in data.items():
+        name = str(form_key)
+        if not name.startswith("dim_"):
+            continue
+        name = name[len("dim_"):]
+        owners = [i for i in indexes if name.endswith(str(i)) and len(name) > len(str(i))]
+        value = str(raw).strip()
+        if owners and value:
+            owner = max(owners)
+            out.setdefault(owner, {})[name[: -len(str(owner))]] = value
+    return out
+
+
+def _line_memo(name: str, memo: str) -> str:
+    """The ledger's line has a memo but no party field, so a line's name is carried
+    in front of its memo: "Acme Corp: Consulting"."""
+    name, memo = name.strip(), memo.strip()
+    if name and memo:
+        return f"{name}: {memo}"
+    return name or memo
+
+
+def _seq_of(value: object) -> "list[dict[str, object]]":
+    """The dict rows of a ledger list, skipping anything malformed."""
+    if not isinstance(value, list):
+        return []
+    return [row for row in value if isinstance(row, dict)]
+
+
 def _qs_escape(text: str) -> str:
     """Percent-encode a short message for a redirect query string."""
     from urllib.parse import quote
@@ -594,6 +645,15 @@ def _json(status: int, payload: object) -> Response:
     return Response(status, json.dumps(payload), "application/json")
 
 
+def _roles_with(permission: Permission) -> str:
+    """The tenant roles that hold `permission` by default, as readable text
+    ("owner or controller"), for telling a blocked user who can override."""
+    names = [r.value for r in Role if not r.is_platform and permission in role_permissions(r)]
+    if not names:
+        return "no role"
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+
+
 def _month_bounds(period: str) -> "tuple[str, str]":
     """The first and last calendar day of a ``YYYY-MM`` period, as ISO dates."""
     year, month = int(period[:4]), int(period[5:7])
@@ -655,7 +715,7 @@ class WebApp:
         emailer: "Callable[[str, str, str], None] | None" = None,
         saved_reports: SavedReportStore | None = None,
         report_clock: "Callable[[], datetime] | None" = None,
-        business_date: "Callable[[], date] | None" = None,
+        business_clock: "Callable[[], datetime] | None" = None,
         qbo: QboConnectService | None = None,
         webhooks: "WebhookEndpointStore | None" = None,
         webhook_outbox: "WebhookOutbox | None" = None,
@@ -773,7 +833,9 @@ class WebApp:
         # None keeps the old behaviour of anchoring everything to the owner's
         # saved opening date, which is what an assumptions-only tenant wants
         # and what every fixture in the suite was written against. See `_as_of`.
-        self._business_date = business_date
+        # The instant "now" for a deployment whose books are read live. The
+        # calendar date is taken in each company's own time zone (see `_as_of`).
+        self._business_clock = business_clock
         self._report_clock: Callable[[], datetime] = (
             report_clock if report_clock is not None else (lambda: datetime.now(timezone.utc))
         )
@@ -1837,10 +1899,33 @@ class WebApp:
                 and parts[3] == "trial-balance"):
             return self._require(subject, token_tenant, parts[1], P.VIEW_TRANSACTIONS,
                                  lambda t: self._books_trial_balance_page(subject, t))
+        # /t/<tenant>/books/accounts (POST) -> create an account
+        if (len(parts) == 4 and parts[0] == "t" and parts[2] == "books"
+                and parts[3] == "accounts" and req.method == "POST"):
+            return self._require(subject, token_tenant, parts[1], P.POST_JOURNAL,
+                                 lambda t: self._books_account_create(subject, t, req.body))
+        # /t/<tenant>/books/accounts/new -> the new-account form
+        if (len(parts) == 5 and parts[0] == "t" and parts[2] == "books"
+                and parts[3] == "accounts" and parts[4] == "new" and req.method == "GET"):
+            return self._require(subject, token_tenant, parts[1], P.POST_JOURNAL,
+                                 lambda t: self._books_account_form(subject, t, None, req.query))
+        # /t/<tenant>/books/accounts/<code>/edit -> the edit form (GET) or save it (POST)
+        if (len(parts) == 6 and parts[0] == "t" and parts[2] == "books"
+                and parts[3] == "accounts" and parts[5] == "edit"):
+            if req.method == "POST":
+                return self._require(subject, token_tenant, parts[1], P.POST_JOURNAL,
+                                     lambda t: self._books_account_edit(subject, t, parts[4], req.body))
+            return self._require(subject, token_tenant, parts[1], P.POST_JOURNAL,
+                                 lambda t: self._books_account_form(subject, t, parts[4], req.query))
+        # /t/<tenant>/books/accounts/<code>/active (POST) -> inactivate or reactivate
+        if (len(parts) == 6 and parts[0] == "t" and parts[2] == "books"
+                and parts[3] == "accounts" and parts[5] == "active" and req.method == "POST"):
+            return self._require(subject, token_tenant, parts[1], P.POST_JOURNAL,
+                                 lambda t: self._books_account_active(subject, t, parts[4], req.body))
         # /t/<tenant>/books/accounts -> chart of accounts
         if len(parts) == 4 and parts[0] == "t" and parts[2] == "books" and parts[3] == "accounts":
             return self._require(subject, token_tenant, parts[1], P.VIEW_TRANSACTIONS,
-                                 lambda t: self._books_accounts_page(subject, t))
+                                 lambda t: self._books_accounts_page(subject, t, req.query))
         # /t/<tenant>/books/statements -> P&L + balance sheet from posted books
         if len(parts) == 4 and parts[0] == "t" and parts[2] == "books" and parts[3] == "statements":
             return self._require(subject, token_tenant, parts[1], P.VIEW_TRANSACTIONS,
@@ -2075,7 +2160,7 @@ class WebApp:
         if (len(parts) == 4 and parts[0] == "api" and parts[2] == "close"
                 and parts[3] == "publish" and req.method == "POST"):
             return self._require(subject, token_tenant, parts[1], P.PUBLISH_CLOSE,
-                                 lambda t: self._close_publish(subject, t))
+                                 lambda t: self._close_publish(subject, t, req.body))
 
         # /api/<tenant>/packages/<period>  -> published package JSON (verified)
         if len(parts) == 4 and parts[0] == "api" and parts[2] == "packages" and req.method == "GET":
@@ -2369,19 +2454,29 @@ class WebApp:
         and started the 13-week outlook two months in the past — a confident,
         wrong figure of exactly the kind this product exists not to show.
         """
-        if self._ledger is not None and self._business_date is not None:
-            return self._business_date()
+        if self._ledger is not None and self._business_clock is not None:
+            return company_today(t.state.timezone, self._business_clock())
         return t.inputs.opening.as_of
 
     def _today(self, t: _Tenant) -> str:
         """The business's working date, which every screen agrees on."""
         return self._as_of(t).isoformat()
 
+    def _company_today_now(self, t: _Tenant) -> date:
+        """The real business date today, in the company's time zone. Used where
+        the ledger needs the calendar date itself (overdue checks, the cutover
+        month-end rule, go-live and bank-history defaults), not the books'
+        as-of date, which an assumptions-only tenant anchors to its saved day.
+        Reads the production clock, or the session clock when none is wired."""
+        now = self._business_clock() if self._business_clock is not None else (
+            datetime.fromtimestamp(self._session_clock(), timezone.utc))
+        return company_today(t.state.timezone, now)
+
     def _arap_page(self, subject: str, t: _Tenant, kind: str, query: "dict[str, str]") -> Response:
         if self._ledger is None:
             return self._shell(subject, t, kind, render_books_unavailable(
                 "No ledger service is configured for this deployment."))
-        docs = self._ledger.documents(t.tenant_id, kind)
+        docs = self._ledger.documents(t.tenant_id, kind, today=self._company_today_now(t).isoformat())
         if not docs.ok:
             return self._shell(subject, t, kind, render_books_unavailable(docs.error()))
         mirrored = self._mirrored_open_items(t, kind, docs.body)
@@ -2407,6 +2502,7 @@ class WebApp:
             today=self._today(t), can_post=can_post,
             attachment_counts=raw_counts if isinstance(raw_counts, dict) else None,
             message=query.get("ok", ""), error=query.get("err", ""), banks=banks,
+            query=query,
             # (code, label): the label reads "4000 — Sales", or "Sales" for an
             # account QuickBooks has no number for.
             credit_accounts=tuple((str(a.get("code")),
@@ -2683,14 +2779,86 @@ class WebApp:
         return self._shell(subject, t, "books", render_trial_balance(
             t.tenant_id, res.body, id_codes=self._id_codes(t)))
 
-    def _books_accounts_page(self, subject: str, t: _Tenant) -> Response:
+    def _books_accounts_page(self, subject: str, t: _Tenant, query: "dict[str, str]") -> Response:
         if self._ledger is None:
             return self._shell(subject, t, "books", render_books_unavailable())
         res = self._ledger.accounts(t.tenant_id)
         if not res.ok:
             return self._shell(subject, t, "books", render_books_unavailable(res.error()))
+        # The balance column reads the trial balance; if that can't be read the
+        # column says so rather than the page failing.
+        tb = self._ledger.trial_balance(t.tenant_id)
+        perms, _role = self._perms_role(subject, t.tenant_id)
+        can_edit = self._policy is None or Permission.POST_JOURNAL in perms
         return self._shell(subject, t, "books", render_chart_of_accounts(
-            t.tenant_id, res.body, id_codes=self._id_codes(t)))
+            t.tenant_id, res.body, id_codes=self._id_codes(t),
+            tb=tb.body if tb.ok else None, can_edit=can_edit,
+            show_inactive=query.get("inactive") == "1",
+            message=query.get("ok", ""), error=query.get("err", "")))
+
+    def _books_account_form(self, subject: str, t: _Tenant, code: "str | None",
+                            query: "dict[str, str]") -> Response:
+        if self._ledger is None:
+            return self._shell(subject, t, "books", render_books_unavailable())
+        res = self._ledger.accounts(t.tenant_id)
+        if not res.ok:
+            return self._shell(subject, t, "books", render_books_unavailable(res.error()))
+        account = None
+        if code is not None:
+            account = next((a for a in _seq_of(res.body.get("accounts"))
+                            if str(a.get("code")) == code), None)
+            if account is None:
+                return self._shell(subject, t, "books",
+                                   render_books_unavailable(f"There is no account {code} in the chart."))
+        return self._shell(subject, t, "books", render_account_form(
+            t.tenant_id, res.body, account=account, id_codes=self._id_codes(t),
+            error=query.get("err", "")))
+
+    def _books_account_create(self, subject: str, t: _Tenant, body: str) -> Response:
+        if self._ledger is None:
+            return _redirect(f"/t/{t.tenant_id}/books/accounts?err=No+ledger+service+configured")
+        data = self._form_or_json(body)
+        number = str(data.get("number", "")).strip()
+        res = self._ledger.create_account(
+            t.tenant_id, number, str(data.get("name", "")).strip(),
+            subtype=str(data.get("subtype", "")).strip(),
+            parent_code=str(data.get("parent_code", "")).strip(),
+        )
+        if not res.ok:
+            return _redirect(f"/t/{t.tenant_id}/books/accounts/new?err={_qs_escape(res.error())}")
+        return _redirect(f"/t/{t.tenant_id}/books/accounts?ok={_qs_escape(f'Added account {number}.')}")
+
+    def _books_account_edit(self, subject: str, t: _Tenant, code: str, body: str) -> Response:
+        if self._ledger is None:
+            return _redirect(f"/t/{t.tenant_id}/books/accounts?err=No+ledger+service+configured")
+        # Blank fields are kept: clearing a parent sends an empty parent_code, and
+        # that must reach the ledger rather than vanish as "not sent".
+        data: dict[str, object] = {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
+        # Only the fields the form sent are changed; the ledger decides the rest.
+        changes: dict[str, object] = {}
+        if "name" in data:
+            changes["name"] = str(data["name"]).strip()
+        if "number" in data:
+            changes["number"] = str(data["number"]).strip()
+        if "subtype" in data:
+            changes["subtype"] = str(data["subtype"]).strip() or None
+        if "parent_code" in data:
+            changes["parent_code"] = str(data["parent_code"]).strip() or None
+        res = self._ledger.update_account(t.tenant_id, code, changes)
+        back = f"/t/{t.tenant_id}/books/accounts/{quote(code, safe='')}/edit"
+        if not res.ok:
+            return _redirect(f"{back}?err={_qs_escape(res.error())}")
+        return _redirect(f"/t/{t.tenant_id}/books/accounts?ok={_qs_escape(f'Saved account {code}.')}")
+
+    def _books_account_active(self, subject: str, t: _Tenant, code: str, body: str) -> Response:
+        if self._ledger is None:
+            return _redirect(f"/t/{t.tenant_id}/books/accounts?err=No+ledger+service+configured")
+        active = str(self._form_or_json(body).get("active", "")).strip().lower() == "true"
+        res = self._ledger.set_account_active(t.tenant_id, code, active)
+        if not res.ok:
+            return _redirect(f"/t/{t.tenant_id}/books/accounts?err={_qs_escape(res.error())}")
+        verb = "Reactivated" if active else "Inactivated"
+        return _redirect(f"/t/{t.tenant_id}/books/accounts?ok={_qs_escape(f'{verb} account {code}.')}")
 
     def _books_register_page(self, subject: str, t: _Tenant, code: str) -> Response:
         if self._ledger is None:
@@ -3130,7 +3298,7 @@ class WebApp:
         client = self._qbo.api_client(t.tenant_id)
         if client is None:
             return _redirect(f"/t/{t.tenant_id}/connect")
-        today = date.fromtimestamp(self._session_clock())
+        today = self._company_today_now(t)
         result = bring_over_history(
             client, self._ledger, t.tenant_id, today,
             imported_at=datetime.fromtimestamp(self._session_clock(), timezone.utc).isoformat())
@@ -4836,28 +5004,44 @@ class WebApp:
         date = str(data.get("date", "")).strip()
         memo = str(data.get("memo", "")).strip()
         lines: list[dict[str, object]] = []
+        totals = {"DEBIT": 0, "CREDIT": 0}
+        indexes = _line_indexes(data)
+        dims_by_line = _dimensions_by_line(data, indexes)
         try:
-            for i in range(1, 5):
+            for pos, i in enumerate(indexes, 1):
                 code = str(data.get(f"code{i}", "")).strip()
-                if not code:
-                    continue
                 debit = self._amount_to_minor(str(data.get(f"debit{i}", "")))
                 credit = self._amount_to_minor(str(data.get(f"credit{i}", "")))
+                if not code:
+                    # An amount on a row with no account would otherwise vanish silently.
+                    if debit or credit:
+                        raise ValueError(f"line {pos}: choose an account")
+                    continue
                 if debit and credit:
-                    raise ValueError(f"line {i}: enter a debit or a credit, not both")
-                dims = self._dimensions_of(data, suffix=str(i))
+                    raise ValueError(f"line {pos}: enter a debit or a credit, not both")
                 line: dict[str, object] = {"code": code}
+                line_memo = _line_memo(str(data.get(f"name{i}", "")), str(data.get(f"memo{i}", "")))
+                if line_memo:
+                    line["memo"] = line_memo
+                dims = dims_by_line.get(i)
                 if dims:
                     line["dimensions"] = dims
                 if debit:
                     lines.append({**line, "side": "DEBIT", "amount_minor": str(debit)})
+                    totals["DEBIT"] += debit
                 elif credit:
                     lines.append({**line, "side": "CREDIT", "amount_minor": str(credit)})
+                    totals["CREDIT"] += credit
         except ValueError as exc:
             return _redirect(f"/t/{t.tenant_id}/books?err={_qs_escape(str(exc))}")
         if len(lines) < 2:
             return _redirect(
                 f"/t/{t.tenant_id}/books?err={_qs_escape('An entry needs at least two lines')}")
+        if totals["DEBIT"] != totals["CREDIT"]:
+            # Checked here as well as by the ledger, so the owner sees both totals.
+            unbalanced = (f"Debits {_dollars(totals['DEBIT'])} must equal "
+                          f"credits {_dollars(totals['CREDIT'])}")
+            return _redirect(f"/t/{t.tenant_id}/books?err={_qs_escape(unbalanced)}")
 
         res = self._ledger.post_entry(t.tenant_id, date, lines, memo=memo, source="owner")
         if not res.ok:
@@ -5525,6 +5709,7 @@ class WebApp:
                     t.tenant_id, current,
                     modules_on=enabled_modules(state.modules),
                     fiscal_year_start_month=state.fiscal_year_start_month or 1,
+                    timezone_name=state.timezone or DEFAULT_COMPANY_TIMEZONE,
                     mirrors_quickbooks=str(current.get("book_of_record") or "") == "quickbooks",
                     can_manage_settings=can_settings,
                     can_manage_retention=can_retention,
@@ -5563,6 +5748,17 @@ class WebApp:
                 return _redirect(f"{back}?err=Choose+the+month+your+fiscal+year+starts+in")
             # Unset reads as January, so choosing January then changes nothing.
             fiscal_changed = (self._store.load(t.tenant_id).fiscal_year_start_month or 1) != int(raw_month)
+        # The company's time zone is saved here with the other local settings.
+        tz_name = ""
+        choice = str(data.get("timezone", "")).strip()
+        if choice:
+            typed = str(data.get("timezone_other", "")).strip() if choice == "other" else choice
+            try:
+                tz_name = validate_timezone(typed)
+            except ValueError as exc:
+                return _redirect(f"{back}?err={_qs_escape(str(exc))}")
+        tz_changed = bool(tz_name) and tz_name != (self._store.load(t.tenant_id).timezone
+                                                   or DEFAULT_COMPANY_TIMEZONE)
         patch: dict[str, object] = {}
         for key in ("inventory_costing_method", "base_currency", "multi_currency_enabled"):
             if str(data.get(key, "")).strip():
@@ -5577,24 +5773,30 @@ class WebApp:
                 if not may_retention:
                     return _redirect(f"{back}?err=Changing+retention+needs+the+Manage+data+retention+permission")
                 patch[key] = str(data.get(key, "")).strip()
-        if not patch and not fiscal_changed:
+        if not patch and not fiscal_changed and not tz_changed:
             return _redirect(f"{back}?done=Nothing+to+change")
         # The month is saved first: if that fails nothing has changed anywhere,
         # rather than the ledger's half saved and a 500 for the rest.
         saved = sorted(patch.keys())
-        if fiscal_changed:
-            def set_month(state: TenantState) -> None:
-                state.fiscal_year_start_month = int(raw_month)
+        if fiscal_changed or tz_changed:
+            def set_local(state: TenantState) -> None:
+                if fiscal_changed:
+                    state.fiscal_year_start_month = int(raw_month)
+                if tz_changed:
+                    state.timezone = tz_name
 
             try:
-                t.state = update_state(self._store, t.tenant_id, set_month)
+                t.state = update_state(self._store, t.tenant_id, set_local)
             except Exception:  # noqa: BLE001 - a store failure, said plainly
-                return _redirect(f"{back}?err=Couldn%27t+save+the+fiscal+year+start%3B+nothing+was+changed")
-            saved.append("fiscal_year_start_month")
+                return _redirect(f"{back}?err=Couldn%27t+save+these+settings%3B+nothing+was+changed")
+            if fiscal_changed:
+                saved.append("fiscal_year_start_month")
+            if tz_changed:
+                saved.append("timezone")
         if patch:
             res = self._ledger.save_settings(t.tenant_id, patch)
             if not res.ok:
-                done = " (the fiscal year start was saved)" if fiscal_changed else ""
+                done = " (the time zone and fiscal year changes were saved)" if (fiscal_changed or tz_changed) else ""
                 return _redirect(f"{back}?err={_qs_escape(res.error() + done)}")
         if self._audit is not None:
             self._audit.record(subject, "settings.saved", self._session_clock(),
@@ -5617,7 +5819,8 @@ class WebApp:
     def _debt_page(self, subject: str, t: _Tenant, query: "dict[str, str]") -> Response:
         if self._ledger is None:
             return self._shell(subject, t, "debt", render_debt_unavailable("No ledger service is configured."))
-        res = self._ledger.debt_dashboard(t.tenant_id, as_of=query.get("as_of", ""))
+        res = self._ledger.debt_dashboard(
+            t.tenant_id, as_of=query.get("as_of", "") or self._company_today_now(t).isoformat())
         if not res.ok:
             return self._shell(subject, t, "debt", render_debt_unavailable(res.error()))
         can_write = self._can_post(subject, t)
@@ -5797,7 +6000,8 @@ class WebApp:
     def _health_page(self, subject: str, t: _Tenant, query: "dict[str, str]") -> Response:
         if self._ledger is None:
             return self._shell(subject, t, "health", render_health_unavailable("No ledger service is configured."))
-        res = self._ledger.ratios(t.tenant_id, as_of=query.get("as_of", ""))
+        res = self._ledger.ratios(
+            t.tenant_id, as_of=query.get("as_of", "") or self._company_today_now(t).isoformat())
         if not res.ok:
             return self._shell(subject, t, "health", render_health_unavailable(res.error()))
         return self._shell(subject, t, "health", render_health(
@@ -6384,8 +6588,11 @@ class WebApp:
         perms, _role = self._perms_role(subject, t.tenant_id)
         can_manage = self._policy is None or Permission.MANAGE_CLOSE in perms
         can_publish = self._policy is None or Permission.PUBLISH_CLOSE in perms
+        can_override = Permission.OVERRIDE_CLOSE_GATE in perms
         body = render_close_body(self._close_board(t), t.tenant_id,
-                                 can_manage=can_manage, can_publish=can_publish)
+                                 can_manage=can_manage, can_publish=can_publish,
+                                 can_override=can_override,
+                                 override_roles=_roles_with(Permission.OVERRIDE_CLOSE_GATE))
         return self._shell(subject, t, "close", body)
 
     # --- scenario planning (what-if) ----------------------------------------
@@ -6672,7 +6879,7 @@ class WebApp:
         client = self._qbo.api_client(t.tenant_id) if self._qbo is not None else None
         if client is None:
             return None, "connect QuickBooks first: the baseline is read from your spending there"
-        today = date.fromtimestamp(self._session_clock())
+        today = self._company_today_now(t)
         try:
             baseline = baseline_from_quickbooks(client, today, t.config.currency)
         except Exception as exc:  # noqa: BLE001 - a live API failure, said plainly
@@ -6734,12 +6941,12 @@ class WebApp:
         chosen = query.get("date", "")
         plan = None
         if chosen:
-            res = self._ledger.cutover_plan(t.tenant_id, chosen)
+            res = self._ledger.cutover_plan(t.tenant_id, chosen, today=self._company_today_now(t).isoformat())
             raw = res.body.get("plan") if res.ok else None
             plan = raw if isinstance(raw, dict) else None
         body = render_cutover(
             t.tenant_id, status=status.body, plan=plan,
-            cutover_date=chosen or self._last_month_end(date.fromtimestamp(self._session_clock())),
+            cutover_date=chosen or self._last_month_end(self._company_today_now(t)),
             message=query.get("ok", ""), error=query.get("err", ""))
         return self._shell(subject, t, "connect", body)
 
@@ -6757,6 +6964,7 @@ class WebApp:
             t.tenant_id, cutover_date=cutover_date, signed_by=signed_by,
             report_hash=str(data.get("report_hash", "")).strip(),
             accept_differences=str(data.get("accept_differences", "")) in ("on", "true", "1"),
+            today=self._company_today_now(t).isoformat(),
         )
         if not res.ok:
             return _redirect(f"{back}?date={cutover_date}&err={_qs_escape(res.error())}")
@@ -7162,7 +7370,7 @@ class WebApp:
                     self._audit.record(subject, "qbo.refresh_refused", self._session_clock(),
                                        tenant_id=t.tenant_id, detail=refusal)
                 return self._connect_result(t, "migrate", False, refusal)
-        as_of = date.fromtimestamp(self._session_clock())
+        as_of = self._company_today_now(t)
         try:
             inputs, summary = build_inputs_from_qbo(client, as_of=as_of, currency=t.config.currency)
         except Exception:
@@ -7240,7 +7448,7 @@ class WebApp:
         # used to lock today's whole month — go-live freezes the cutover month and
         # everything before it — so nothing could be posted for the rest of it,
         # including the catch-ups that keep a parallel-run mirror current.
-        today = date.fromtimestamp(self._session_clock())
+        today = self._company_today_now(t)
         cutover = (today.replace(day=1) - timedelta(days=1)).isoformat()
         result = migrate_qbo_to_ledger(
             client, self._ledger, t.tenant_id,
@@ -7358,13 +7566,19 @@ class WebApp:
         board = board.with_task_status(key, status)
         # Record who prepared the close so the authoritative publish can enforce
         # separation of duties (the preparer may not also publish).
-        board = dataclasses.replace(board, prepared_by=subject or board.prepared_by)
+        # A refused gate reflects the tasks as they were; advancing one makes it stale.
+        board = dataclasses.replace(board, prepared_by=subject or board.prepared_by, gate_failures=())
         self._close[t.tenant_id] = board
         return _json(200, {"id": key, "status": status, "done": board.done, "total": board.total,
                            "complete": board.complete})
 
-    def _close_publish(self, subject: str, t: _Tenant) -> Response:
+    def _close_publish(self, subject: str, t: _Tenant, body: str = "") -> Response:
         """Seal the period once every task is done (the publish gate).
+
+        `{"override": true, "override_reason": "..."}` seals over failed checks
+        that are empty or unreconciled. That needs OVERRIDE_CLOSE_GATE, checked
+        here on the server, and a reason; the ledger refuses the trial balance
+        regardless. Every override is recorded on the period and in the audit log.
 
         When a ledger service is wired, this DELEGATES to its authoritative close
         state machine — which builds the package from the books, runs the gate,
@@ -7372,6 +7586,27 @@ class WebApp:
         package. The local board flag is then a mirror of that authoritative
         state, not the source of truth. With no ledger (pure-forecast dev mode)
         it falls back to the local board seal so the screen still works."""
+        try:
+            data = json.loads(body) if body.strip() else {}
+        except json.JSONDecodeError:
+            return _json(400, {"error": "invalid JSON body"})
+        if not isinstance(data, dict):
+            return _json(400, {"error": "invalid JSON body"})
+        wants_override = data.get("override") is True
+        override_reason = str(data.get("override_reason") or "").strip()
+        if wants_override:
+            # Overriding a failed gate needs its own permission, enforced here on
+            # the server: a hidden button or a bare publish permission is not enough.
+            perms, _role = self._perms_role(subject, t.tenant_id)
+            if Permission.OVERRIDE_CLOSE_GATE not in perms:
+                return _json(403, {"error": "insufficient role",
+                                   "need": Permission.OVERRIDE_CLOSE_GATE.value})
+            if not override_reason:
+                return _json(400, {"error": "an override must state a reason"})
+            if self._ledger is None:
+                return _json(400, {"error": "a gate override needs the ledger service, "
+                                            "which runs the checks it overrides"})
+
         board = self._close_board(t)
         if board.sealed:
             return _json(200, {"period": board.period, "sealed": True})
@@ -7379,6 +7614,7 @@ class WebApp:
             return _json(409, {"error": "every close task must be done before sealing",
                                "done": board.done, "total": board.total})
 
+        override: CloseOverrideRecord | None = None
         if self._ledger is not None:
             frm, to = _month_bounds(board.period)
             # The board's completeness is a local UX pre-gate; the AUTHORITATIVE
@@ -7392,16 +7628,40 @@ class WebApp:
                     # Separation of duties: whoever prepared the close (advanced
                     # the tasks) may not also publish it.
                     prepared_by=board.prepared_by,
+                    override_reason=override_reason if wants_override else None,
                 )
             except LedgerUnavailable:
                 return _json(503, {"error": "the ledger service is unreachable; try again"})
             if not res.ok:
                 # Surface the authoritative gate/SoD/balance error to the UI.
-                return _json(res.status or 409, dict(res.body) if res.body
-                             else {"error": "close was refused by the ledger"})
+                refused = dict(res.body) if res.body else {"error": "close was refused by the ledger"}
+                checks = refused.get("checks")
+                if isinstance(checks, list):
+                    # Remember which checks failed, so the close page can show them
+                    # and offer an override to someone who may give one.
+                    failures = tuple(
+                        GateCheck(str(c.get("id", "")), str(c.get("label", "")),
+                                  str(c.get("detail", "")), bool(c.get("overridable")))
+                        for c in checks if isinstance(c, dict))
+                    self._close[t.tenant_id] = dataclasses.replace(board, gate_failures=failures)
+                return _json(res.status or 409, refused)
+            ov = res.body.get("override") if res.body else None
+            if isinstance(ov, dict):
+                ov_checks = ov.get("checks")
+                override = CloseOverrideRecord(
+                    by=str(ov.get("by", "")), at=str(ov.get("at", "")),
+                    reason=str(ov.get("reason", "")),
+                    checks=tuple(str(c.get("label", "")) for c in ov_checks
+                                 if isinstance(c, dict)) if isinstance(ov_checks, list) else (),
+                )
 
-        board = dataclasses.replace(board, sealed=True)
+        board = dataclasses.replace(board, sealed=True, gate_failures=(), override=override)
         self._close[t.tenant_id] = board
+        if override is not None and self._audit is not None:
+            # Who overrode, when, why, and over which checks: append-only evidence.
+            self._audit.record(subject, "close.gate_overridden", self._session_clock(),
+                               tenant_id=t.tenant_id, target=board.period,
+                               detail=f"{override.reason} | checks: {'; '.join(override.checks)}")
         def sealed(state: TenantState) -> None:
             state.decisions.append({"id": len(state.decisions) + 1, "kind": "close",
                                     "label": f"Sealed {board.period}"})
@@ -7409,6 +7669,10 @@ class WebApp:
         t.state = update_state(self._store, t.tenant_id, sealed)
         # Fan the event out to any registered webhook endpoints, durably.
         self._emit_event(t.tenant_id, "close.sealed", {"period": board.period})
+        if override is not None:
+            return _json(200, {"period": board.period, "sealed": True, "override": {
+                "by": override.by, "at": override.at, "reason": override.reason,
+                "checks": list(override.checks)}})
         return _json(200, {"period": board.period, "sealed": True})
 
     def _emit_event(self, tenant_id: str, event_type: str, data: "dict[str, object]") -> int:

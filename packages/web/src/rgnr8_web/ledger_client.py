@@ -269,10 +269,13 @@ class LedgerClient:
         controls: list[dict[str, object]] | None = None,
         reconciliations: list[dict[str, object]] | None = None,
         require_signoff: bool = False,
+        override_reason: str | None = None,
     ) -> LedgerResponse:
         """Seal a period through the ledger's authoritative close state machine:
         it builds the package from the books, runs the gate, and only on pass
-        locks the period and persists the immutable package."""
+        locks the period and persists the immutable package. `override_reason`
+        seals over failed empty/unreconciled checks (the caller must already have
+        checked the override permission); the ledger still refuses the trial balance."""
         payload: dict[str, object] = {
             "from": frm, "to": to, "published_by": published_by,
         }
@@ -286,6 +289,9 @@ class LedgerClient:
             payload["reconciliations"] = reconciliations
         if require_signoff:
             payload["require_signoff"] = True
+        if override_reason is not None:
+            payload["override"] = True
+            payload["override_reason"] = override_reason
         return self._call("POST", f"/t/{tenant}/close/publish", payload)
 
     def request_reopen(
@@ -345,9 +351,11 @@ class LedgerClient:
     def ten99(self, tenant: str, year: str) -> LedgerResponse:
         return self._call("GET", f"/t/{tenant}/1099/{urllib.parse.quote(year)}")
 
-    def documents(self, tenant: str, kind: str) -> LedgerResponse:
-        """kind: "invoices" or "bills"."""
-        return self._call("GET", f"/t/{tenant}/{kind}")
+    def documents(self, tenant: str, kind: str, *, today: str = "") -> LedgerResponse:
+        """kind: "invoices" or "bills". `today` is the business's working date
+        (YYYY-MM-DD) for the overdue check; the ledger falls back to UTC if unset."""
+        query = "?" + urllib.parse.urlencode({"today": today}) if today else ""
+        return self._call("GET", f"/t/{tenant}/{kind}{query}")
 
     def document(self, tenant: str, kind: str, doc_id: str) -> LedgerResponse:
         return self._call("GET", f"/t/{tenant}/{kind}/{doc_id}")
@@ -675,14 +683,27 @@ class LedgerClient:
         return self._call("GET", f"/t/{tenant}/aging/{side}{qs}")
 
     def create_account(
-        self, tenant: str, code: str, name: str, *, subtype: str = "", type_: str = ""
+        self, tenant: str, code: str, name: str, *, subtype: str = "", type_: str = "",
+        parent_code: str = "",
     ) -> LedgerResponse:
         payload: dict[str, object] = {"code": code, "name": name}
         if subtype:
             payload["subtype"] = subtype
         if type_:
             payload["type"] = type_
+        if parent_code:
+            payload["parent_code"] = parent_code
         return self._call("POST", f"/t/{tenant}/accounts", payload)
+
+    def update_account(self, tenant: str, code: str, changes: Mapping[str, object]) -> LedgerResponse:
+        """PATCH one account: only the fields in `changes` are changed. `number`
+        renames the account code; `subtype` and `parent_code` take null to clear.
+        The ledger decides what is allowed and says why when it is not."""
+        return self._call("PATCH", f"/t/{tenant}/accounts/{urllib.parse.quote(code, safe='')}", dict(changes))
+
+    def set_account_active(self, tenant: str, code: str, active: bool) -> LedgerResponse:
+        """Inactivate (active=False) or reactivate (active=True) one account."""
+        return self.update_account(tenant, code, {"active": active})
 
     def seed_chart(self, tenant: str, category: str, *, currency: str = "USD") -> LedgerResponse:
         return self._call(
@@ -979,18 +1000,25 @@ class LedgerClient:
         """The cutover record (if any) and why a backout couldn't happen now."""
         return self._call("GET", f"/t/{tenant}/cutover")
 
-    def cutover_plan(self, tenant: str, cutover_date: str) -> LedgerResponse:
-        """What a cutover on that month-end would do; writes nothing."""
-        return self._call("POST", f"/t/{tenant}/cutover/plan", {"cutover_date": cutover_date})
+    def cutover_plan(self, tenant: str, cutover_date: str, *, today: str = "") -> LedgerResponse:
+        """What a cutover on that month-end would do; writes nothing. `today` is the
+        business's working date; plan and execute must be given the same one."""
+        payload: dict[str, object] = {"cutover_date": cutover_date}
+        if today:
+            payload["today"] = today
+        return self._call("POST", f"/t/{tenant}/cutover/plan", payload)
 
     def cutover_execute(
         self, tenant: str, *, cutover_date: str, signed_by: str, report_hash: str,
-        accept_differences: bool,
+        accept_differences: bool, today: str = "",
     ) -> LedgerResponse:
-        return self._call("POST", f"/t/{tenant}/cutover/execute", {
+        payload: dict[str, object] = {
             "cutover_date": cutover_date, "signed_by": signed_by,
             "report_hash": report_hash, "accept_differences": accept_differences,
-        })
+        }
+        if today:
+            payload["today"] = today
+        return self._call("POST", f"/t/{tenant}/cutover/execute", payload)
 
     def cutover_backout(self, tenant: str) -> LedgerResponse:
         return self._call("POST", f"/t/{tenant}/cutover/backout")
