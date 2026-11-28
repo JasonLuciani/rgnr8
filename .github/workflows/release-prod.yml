@@ -1,0 +1,105 @@
+name: Release to production
+
+# The ONLY way code reaches production (see CLAUDE.md -> Releasing).
+# A human runs this from Actions -> Release to production -> Run workflow.
+# It refuses commits whose CI isn't green, deploys that exact commit to each prod
+# Render service in order (stopping on the first failure), and tags the release.
+#
+# Setup (once): repo secret RENDER_API_KEY (Render -> Account settings -> API keys).
+# Prod Render services must have Auto-Deploy OFF, or merges to main still ship
+# immediately and this workflow only re-deploys what's already live.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit SHA, tag, or branch to release (default main)
+        required: true
+        default: main
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-production
+  cancel-in-progress: false
+
+env:
+  # name:service-id, deployed top to bottom. The first one runs DB migrations
+  # (preDeployCommand), so it goes first.
+  RENDER_SERVICES: |
+    rgnr8-web:srv-da65eu0u01pc7399go3g
+    rgnr8-worker:crn-da65eu0u01pc7399go30
+    # rgnr8-ledger (srv-da65eu0u01pc7399go2g) is suspended: single-service mode
+    # runs the ledger inside rgnr8-web. Re-add it here if it is ever resumed.
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # The "production" environment's required reviewers are the approval gate.
+    # Configure in Settings -> Environments -> production (see CLAUDE.md).
+    environment: production
+    steps:
+      - name: Resolve commit and require green CI
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$REPO/commits/$REF" --jq .sha)
+          on_main=$(gh api "repos/$REPO/compare/main...$sha" --jq '.status')
+          if [ "$on_main" != "identical" ] && [ "$on_main" != "behind" ]; then
+            echo "::error::$sha is not on main (compare status: $on_main). Only merged code ships."; exit 1
+          fi
+          ci=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$sha" --json status,conclusion --limit 1 --jq '.[0] | "\(.status)/\(.conclusion)"')
+          if [ "$ci" != "completed/success" ]; then
+            echo "::error::CI for $sha is '$ci', not completed/success. Fix or wait, then re-run."; exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Releasing $sha (CI green)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy to Render
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [ -n "${RENDER_API_KEY:-}" ] || { echo "::error::Missing repo secret RENDER_API_KEY."; exit 1; }
+          api="https://api.render.com/v1"
+          auth=(-H "Authorization: Bearer $RENDER_API_KEY" -H "Accept: application/json")
+          echo "$RENDER_SERVICES" | while IFS=: read -r name id; do
+            name=$(echo "$name" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//"); id=$(echo "$id" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//")
+            case "$name" in "#"*|"") continue ;; esac
+            [ -z "$id" ] && continue
+            echo "::group::$name ($id)"
+            dep=$(curl -fsS -X POST "${auth[@]}" -H "Content-Type: application/json" \
+                    -d "{\"commitId\":\"$SHA\"}" "$api/services/$id/deploys" | jq -r .id)
+            echo "deploy $dep started"
+            for i in $(seq 1 120); do   # up to 40 min
+              st=$(curl -fsS "${auth[@]}" "$api/services/$id/deploys/$dep" | jq -r .status)
+              case "$st" in
+                live|deactivated) echo "$name: $st"; break ;;
+                *failed|canceled) echo "::error::$name deploy $dep: $st"; exit 1 ;;
+              esac
+              sleep 20
+            done
+            [ "$st" = "live" ] || [ "$st" = "deactivated" ] || { echo "::error::$name deploy $dep timed out ($st)"; exit 1; }
+            echo "- $name: $st (deploy $dep)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          done
+
+      - name: Tag release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tag="prod-$(date -u +%Y%m%d-%H%M)"
+          prev=$(gh release list --repo "$REPO" --limit 50 --json tagName --jq '[.[] | select(.tagName | startswith("prod-"))][0].tagName // empty')
+          args=(--repo "$REPO" --target "$SHA" --title "$tag" --generate-notes --latest)
+          [ -n "$prev" ] && args+=(--notes-start-tag "$prev")
+          gh release create "$tag" "${args[@]}"
+          echo "Tagged **$tag** (previous: ${prev:-none})" >> "$GITHUB_STEP_SUMMARY"
+

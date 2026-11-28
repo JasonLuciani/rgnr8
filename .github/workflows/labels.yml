@@ -1,0 +1,37 @@
+name: Sync labels
+
+# Creates/updates the workflow labels used in CLAUDE.md. Runs when this file
+# changes on main, or by hand from the Actions tab.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/labels.yml]
+
+permissions:
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          while IFS='|' read -r name color desc; do
+            gh label create "$name" --repo "$REPO" --color "$color" --description "$desc" --force
+          done <<'LABELS'
+          status:ready|0E8A16|Ready to be picked up
+          status:in-progress|FBCA04|Claimed: an agent/human is building it
+          status:in-review|1D76DB|PR open and ready for review/QA
+          status:blocked|B60205|Waiting on a decision or another ticket
+          type:feature|A2EEEF|New capability
+          type:bug|D73A4A|Something is broken
+          type:task|C5DEF5|Chore, refactor, infra, docs
+          priority:P0|B60205|Prod down / data loss: hotfix now
+          priority:P1|D93F0B|Major feature broken
+          priority:P2|FBCA04|Degraded, workaround exists
+          security|5319E7|Touches auth, secrets, tenancy, or PII
+          process|BFD4F2|Dev-process / ground-rules issue
+          LABELS

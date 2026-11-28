@@ -1,0 +1,12 @@
+name: Task / chore
+description: Refactor, infra, dependency, docs, or other non-feature work
+labels: ["type:task", "status:ready"]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What needs doing and why }
+    validations: { required: true }
+  - type: textarea
+    id: done
+    attributes: { label: Done when, value: "- [ ] " }
+    validations: { required: true }

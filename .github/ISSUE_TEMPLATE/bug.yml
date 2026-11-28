@@ -1,0 +1,23 @@
+name: Bug
+description: Something is broken
+labels: ["type:bug", "status:ready"]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happened vs. what should happen }
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes: { label: Steps to reproduce, value: "1. \n2. \n3. " }
+    validations: { required: true }
+  - type: dropdown
+    id: env
+    attributes: { label: Where, options: [production, staging, local] }
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options: ["P0 - prod down / data loss (hotfix)", "P1 - major feature broken", "P2 - degraded, workaround exists", "P3 - minor"]
+  - type: textarea
+    id: acceptance
+    attributes: { label: Acceptance criteria, value: "- [ ] Bug no longer reproduces\n- [ ] Regression test added" }
