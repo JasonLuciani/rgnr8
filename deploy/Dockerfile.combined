@@ -11,7 +11,7 @@
 # "Single-service mode".
 
 # --- ledger build stage: identical to deploy/Dockerfile.ledger -------------
-FROM node:20-slim AS ledger
+FROM node:26-slim AS ledger
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY scripts ./scripts

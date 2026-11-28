@@ -5,7 +5,7 @@
 # reaches it over the internal network.
 
 # --- build stage: install the workspace and compile every @rgnr8/* package ---
-FROM node:20-slim AS build
+FROM node:26-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY scripts ./scripts
@@ -14,7 +14,7 @@ RUN npm ci
 RUN npm run build          # topological workspace build (scripts/build-ws.mjs) → dist/
 
 # --- runtime stage ---
-FROM node:20-slim
+FROM node:26-slim
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=build /app/node_modules ./node_modules
