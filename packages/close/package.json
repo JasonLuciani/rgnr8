@@ -23,7 +23,7 @@
     "@rgnr8/migrations": "^0.1.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.7",
+    "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^5.6.3",
     "@rgnr8/statements": "^0.1.0",
