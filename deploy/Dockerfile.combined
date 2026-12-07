@@ -20,7 +20,7 @@ RUN npm ci
 RUN npm run build          # topological workspace build (scripts/build-ws.mjs) → dist/
 
 # --- runtime: the Python web image, plus a Node runtime for the ledger -----
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
