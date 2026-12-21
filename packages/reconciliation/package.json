@@ -23,8 +23,8 @@
     "@rgnr8/ingestion": "^0.1.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.7",
-    "tsx": "^4.23.15",
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
     "typescript": "^5.6.3"
   }
 }
