@@ -2,7 +2,7 @@
 # The TypeScript ledger service runs as its own image (deploy/Dockerfile.ledger)
 # and its migrations run in the release step; this image serves the owner
 # API/dashboard and the delivery worker.
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
